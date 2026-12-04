@@ -2,6 +2,8 @@
 
 [简体中文](../../需求说明.md) | **English**
 
+Administrators may opt in to individual outbound IPv4 database exceptions in the protected data folder. Setup records the applied list and installs a /32 route for each host via the wired gateway. Status and restore use the saved list. These destination exceptions apply to all programs and ports.
+
 ## Goal
 
 A small Windows 10/11 x64 tool that lets one computer use a phone-hotspot Wi-Fi and an office Ethernet cable at the same time, with a split that can be checked and restored.

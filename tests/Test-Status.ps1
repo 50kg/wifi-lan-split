@@ -130,6 +130,29 @@ try {
     Assert (-not $s.Busy -and $s.Healthy) 'Q: a released lock still reads as busy'
 
     $json=$s | ConvertTo-Json -Depth 8
+    Set-World -Rules (V2-Rules)
+    $db=@('192.0.2.10','198.51.100.20')
+    $state=Load-State
+    $state | Add-Member -Force NoteProperty Gateway '192.168.1.1'
+    $state | Add-Member NoteProperty DatabaseHosts $db
+    Save-State $state
+    $script:rules[0].Remote=@('0.0.0.0-192.0.2.9','192.0.2.11-192.167.255.255','192.169.0.0-198.51.100.19','198.51.100.21-255.255.255.254')
+    $script:dbHop='192.168.1.1'; $script:defaultIndex=11
+    function Find-NetRoute($RemoteIPAddress,$ErrorAction) {
+        if ($RemoteIPAddress -in $db) {[pscustomobject]@{InterfaceIndex=12;DestinationPrefix=($RemoteIPAddress+'/32');NextHop=$script:dbHop}}
+        else {[pscustomobject]@{InterfaceIndex=11}}
+    }
+    function Get-NetRoute($InterfaceIndex,$AddressFamily,$DestinationPrefix,$ErrorAction) {
+        if (-not $InterfaceIndex) {[pscustomobject]@{InterfaceIndex=$script:defaultIndex;DestinationPrefix='0.0.0.0/0'}}
+    }
+    Assert ((Get-Status).Healthy) 'Database exceptions with their exact routes should pass'
+    $script:dbHop='192.168.1.99'
+    Assert ((Check-Of (Get-Status) 'db-routes').State -eq 'error') 'Wrong database gateway was accepted'
+    $script:dbHop='192.168.1.1'; $script:defaultIndex=12
+    Assert ((Check-Of (Get-Status) 'wifi-route').State -eq 'error') 'Non-WiFi default was accepted'
+    $script:defaultIndex=11
+    $script:rules[0].Remote[0]='0.0.0.0-192.0.2.8'
+    Assert ((Check-Of (Get-Status) 'firewall').State -eq 'error') 'An extra public IPv4 exception was accepted'
     Assert ($json -like '*"Checks"*' -and $json -like '*"Summary"*') 'Status does not serialize checks and summary'
     Write-Output 'PASS Test-Status: healthy, moved hotspot, uncovered/covered second wired NIC, stopped guard, exposed new machine, no Wi-Fi, half-applied, missing adapter, unsafe data folder, outdated guard, program- and user-limited rules, alias-limited Wired rule, rules without state.json, update hidden while firewall incomplete, change in progress.'
 } finally {Remove-TestRoot}

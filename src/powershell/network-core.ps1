@@ -33,6 +33,34 @@ function Is-PrivatePrefix([string]$Prefix) {
     $parts=$Prefix.Split('/')
     $parts.Count -eq 2 -and [int]$parts[1] -ge 16 -and $parts[0] -like '192.168.*'
 }
+function Get-DatabaseBlockRanges([string[]]$DatabaseHosts) {
+    # Preserve the broadcast and LAN boundaries used by the original wired block.
+    $numbers=@(foreach ($ip in $DatabaseHosts) {
+        $n=IPv4-Number $ip
+        $octets=[Net.IPAddress]::Parse($ip).GetAddressBytes()
+        if ((Number-IPv4 $n) -ne $ip -or $octets[0] -in @(0,10,127) -or $octets[0] -ge 224 -or
+            ($octets[0] -eq 100 -and $octets[1] -ge 64 -and $octets[1] -le 127) -or
+            ($octets[0] -eq 172 -and $octets[1] -ge 16 -and $octets[1] -le 31) -or
+            $ip -like '169.254.*' -or $ip -like '192.168.*') {
+            throw ('无效的有线数据库 IPv4 地址：'+$ip)
+        }
+        $n
+    })
+    $sorted=@($numbers | Sort-Object -Unique)
+    function Format-Range([uint64]$Start,[uint64]$End) {
+        if ($Start -eq $End) {return (Number-IPv4 $Start)}
+        (Number-IPv4 $Start)+'-'+(Number-IPv4 $End)
+    }
+    foreach ($span in @('0.0.0.0-192.167.255.255','192.169.0.0-255.255.255.254')) {
+        $first,$last=$span.Split('-') | ForEach-Object {IPv4-Number $_}
+        foreach ($n in $sorted) {
+            if ($n -lt $first -or $n -gt $last) {continue}
+            if ($n -gt $first) {Format-Range $first ($n-1)}
+            $first=$n+1
+        }
+        if ($first -le $last) {Format-Range $first $last}
+    }
+}
 function Choose-Adapters {
     $physical = @(Get-NetAdapter -Physical)
     $w = @($physical | Where-Object { $_.MediaType.ToString() -eq 'Native 802.11' -and $_.Status -eq 'Up' })
@@ -125,6 +153,23 @@ function Setup {
     if (-not $dns.Count) { throw 'Wi-Fi 没有 IPv4 DNS 服务器。' }
     if (-not (Get-NetRoute -InterfaceIndex $wifi.ifIndex -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)) { throw 'Wi-Fi 没有 IPv4 默认路由。' }
     if (Get-NetRoute -PolicyStore PersistentStore -InterfaceIndex $eth.ifIndex -DestinationPrefix '192.168.0.0/16' -ErrorAction SilentlyContinue) { throw '网线上已有持久的 192.168.0.0/16 路由，需要人工确认后再使用本工具。' }
+    $databaseHosts=@()
+    $hostFile=Join-Path $Root 'wired-database-ips.txt'
+    if (Test-Path -LiteralPath $hostFile) {
+        if ((Get-Item -LiteralPath $hostFile).Attributes -band [IO.FileAttributes]::ReparsePoint) {throw '数据库名单必须是本机数据文件夹中的普通文件。'}
+        Assert-TrustedFile $hostFile
+        $databaseHosts=@(Get-Content -LiteralPath $hostFile | ForEach-Object {$_.Trim()} | Where-Object {$_} | Sort-Object -Unique)
+    }
+    $outboundRanges=@(Get-DatabaseBlockRanges $databaseHosts)
+    foreach ($ip in $databaseHosts) {
+        $n=IPv4-Number $ip
+        if ($n -ge $wn.First -and $n -le $wn.Last) {throw ('数据库地址位于 Wi-Fi 子网：'+$ip)}
+        foreach ($store in @('ActiveStore','PersistentStore')) {
+            if (Get-NetRoute -PolicyStore $store -AddressFamily IPv4 -DestinationPrefix ($ip+'/32') -ErrorAction SilentlyContinue) {
+                throw ('已存在到 '+$ip+' 的专用路由，无法将它作为本次启用新建的路由。')
+            }
+        }
+    }
     $badRoutes=@(Get-NetRoute -InterfaceIndex $eth.ifIndex -AddressFamily IPv4 | Where-Object { $_.NextHop -ne '0.0.0.0' -and -not (Is-PrivatePrefix $_.DestinationPrefix) })
     $persist=@(Get-NetRoute -PolicyStore PersistentStore -InterfaceIndex $eth.ifIndex -ErrorAction SilentlyContinue)
     $savedRoutes=@(foreach ($r in $badRoutes) {
@@ -139,7 +184,7 @@ function Setup {
         Backup=$backupName; Wifi=(Interface-Snapshot $wifi); Ethernet=(Interface-Snapshot $eth)
         Gateway=$gateway[0]; HotspotPrefix=$wn.Prefix; RemovedRoutes=$savedRoutes
         Profiles=@(Get-NetFirewallProfile -PolicyStore PersistentStore | Select-Object Name,@{n='Enabled';e={$_.Enabled.ToString()}})
-        RouteAdded=$true
+        RouteAdded=$true; DatabaseHosts=$databaseHosts
     }
     Save-State $state
     # Keep an untouched copy of the original record next to the firewall export.
@@ -148,7 +193,8 @@ function Setup {
     Write-Host 'BACKUP READY. Restore.cmd is available offline.' -ForegroundColor Green
     # Scope guards to all wired interfaces, surviving alias changes and additional wired NICs.
     foreach ($direction in @('Outbound','Inbound')) {
-        New-NetFirewallRule -Name "$Group-$direction-v4" -DisplayName "$Group $direction outside LAN" -Group $Group -Direction $direction -Action Block -InterfaceType Wired -Profile Any -Protocol Any -RemoteAddress @('0.0.0.0-192.167.255.255','192.169.0.0-255.255.255.254') | Out-Null
+        $ranges=if ($direction -eq 'Outbound') {$outboundRanges} else {@('0.0.0.0-192.167.255.255','192.169.0.0-255.255.255.254')}
+        New-NetFirewallRule -Name "$Group-$direction-v4" -DisplayName "$Group $direction outside LAN" -Group $Group -Direction $direction -Action Block -InterfaceType Wired -Profile Any -Protocol Any -RemoteAddress $ranges | Out-Null
         New-NetFirewallRule -Name "$Group-$direction-v6" -DisplayName "$Group $direction IPv6" -Group $Group -Direction $direction -Action Block -InterfaceType Wired -Profile Any -Protocol Any -RemoteAddress @('::/1','8000::/1') | Out-Null
         # Exclude overlapping hotspot destinations from every wired interface.
         if ($wn.First -le (IPv4-Number '192.168.255.255') -and $wn.Last -ge (IPv4-Number '192.168.0.0')) {
@@ -162,6 +208,9 @@ function Setup {
     Set-NetIPInterface -InterfaceIndex $wifi.ifIndex -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 10
     Set-NetIPInterface -InterfaceIndex $eth.ifIndex -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 500 -IgnoreDefaultRoutes Enabled
     New-NetRoute -InterfaceIndex $eth.ifIndex -DestinationPrefix '192.168.0.0/16' -NextHop $gateway[0] -RouteMetric 10 | Out-Null
+    foreach ($ip in $databaseHosts) {
+        New-NetRoute -InterfaceIndex $eth.ifIndex -DestinationPrefix ($ip+'/32') -NextHop $gateway[0] -RouteMetric 10 | Out-Null
+    }
     foreach ($r in $savedRoutes) {
         foreach ($store in @('PersistentStore','ActiveStore')) {
             Get-NetRoute -PolicyStore $store -InterfaceIndex $eth.ifIndex -DestinationPrefix $r.Prefix -ErrorAction SilentlyContinue | Where-Object NextHop -eq $r.NextHop | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
@@ -180,8 +229,11 @@ function Restore {
     # Resolve both original identities before making any changes.
     $wifi=Adapter-ByGuid $s.Wifi.Guid; $eth=Adapter-ByGuid $s.Ethernet.Guid
     if ($s.RouteAdded) {
+        $prefixes=@('192.168.0.0/16') + @(foreach ($ip in $s.DatabaseHosts) {$ip+'/32'})
         foreach ($store in @('PersistentStore','ActiveStore')) {
-            Get-NetRoute -PolicyStore $store -InterfaceIndex $eth.ifIndex -DestinationPrefix '192.168.0.0/16' -ErrorAction SilentlyContinue | Where-Object NextHop -eq $s.Gateway | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+            foreach ($prefix in $prefixes) {
+                Get-NetRoute -PolicyStore $store -InterfaceIndex $eth.ifIndex -DestinationPrefix $prefix -ErrorAction SilentlyContinue | Where-Object NextHop -eq $s.Gateway | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+            }
         }
     }
     foreach ($item in @($s.Wifi,$s.Ethernet)) {

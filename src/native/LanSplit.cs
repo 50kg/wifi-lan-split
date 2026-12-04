@@ -708,8 +708,8 @@ public class SplitWindow : Form {
     // ---------- jobs ----------
     void RunPrimary() {
         if (primaryAction == "Setup") {
-            if (!ConfirmDialog.Ask(this, ui, "启用分流", "启用后，网线只能访问 192.168 内网",
-                new[] { "防火墙阻断网线访问 192.168 以外的地址和全部 IPv6", "网线 DNS 改为当前 Wi-Fi 的 DNS", "安装开机自动运行的路由看守", "改动前先备份，随时可以还原；Wi-Fi 不会断开" },
+            if (!ConfirmDialog.Ask(this, ui, "启用分流", "公网默认走 Wi-Fi",
+                new[] { "有线 IPv4 只放行内网和已配置的数据库，IPv6 全部阻断", "网线 DNS 改为当前 Wi-Fi 的 DNS", "安装开机自动运行的路由看守", "改动前先备份，随时可以还原；Wi-Fi 不会断开" },
                 "启用分流", false)) return;
             StartJob("Setup");
         } else if (primaryAction == "Repair") StartJob("Repair");

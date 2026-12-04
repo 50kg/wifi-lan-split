@@ -11,6 +11,12 @@
 - The hotspot's own subnet stays on Wi-Fi and cannot be reached over the office cable.
 - Proxies or tunnels on the LAN that relay the Internet are not handled.
 
+### Optional wired database hosts
+
+After the first launch, an administrator can create `C:\ProgramData\WifiLanSplit\wired-database-ips.txt` with one public IPv4 address per line (for example, `192.0.2.10`, a documentation address). A missing or empty file selects the default LAN-only configuration.
+
+Setup reads the list, adds a persistent /32 route per address through the selected Ethernet gateway, and excludes those destinations from the wired outbound IPv4 block for all programs and ports. The inbound, IPv6 and hotspot blocks still apply. Status checks the effective ranges, each selected host route and the Wi-Fi default route. To change the list, restore the current configuration, edit the file and enable the split again.
+
 ## Using it
 
 1. Extract the whole package to a fixed folder, ideally one only administrators can write to, such as `C:\Program Files\双网分流`. Double-click `双网分流.exe` and accept the administrator prompt.
