@@ -29,6 +29,12 @@ function Adapter-ByGuid($guid) {
     throw 'Unknown adapter identity'
 }
 function Get-NetRoute($PolicyStore,$InterfaceIndex,$DestinationPrefix,$ErrorAction) {
+    if ($DestinationPrefix -in @('192.0.2.10/32','198.51.100.20/32')) {
+        foreach ($hop in '192.168.1.1','192.168.1.2') {
+            [pscustomobject]@{DestinationPrefix=$DestinationPrefix;NextHop=$hop;InterfaceIndex=$InterfaceIndex;PolicyStore=$PolicyStore}
+        }
+        return
+    }
     if ($DestinationPrefix -eq '192.168.0.0/16') {return [pscustomobject]@{NextHop='192.168.1.1';InterfaceIndex=$InterfaceIndex;PolicyStore=$PolicyStore}}
 }
 function Remove-NetRoute {param([Parameter(ValueFromPipeline)]$InputObject,[switch]$Confirm) process {Record-Test 'RemoveRoute' $InputObject}}
@@ -70,6 +76,18 @@ try {
     $profiles=@($script:ops | Where-Object Name -eq SetProfile)
     Assert (@($profiles | Where-Object {$_.Data.Profile -eq 'Private' -and $_.Data.Enabled -eq 'False'}).Count -eq 1) 'Firewall profile state not restored'
 
+    $withHosts=New-Fixture $true
+    $withHosts | Add-Member NoteProperty DatabaseHosts @('192.0.2.10','198.51.100.20')
+    Save-State $withHosts
+    $script:ops.Clear()
+    Restore
+    $hostRemovals=@($script:ops | Where-Object {$_.Name -eq 'RemoveRoute' -and $_.Data.DestinationPrefix -like '*/32'} | ForEach-Object Data)
+    Assert ($hostRemovals.Count -eq 4) 'Expected two owned host routes removed from both stores'
+    foreach ($ip in $withHosts.DatabaseHosts) {
+        foreach ($store in 'PersistentStore','ActiveStore') {
+            Assert (@($hostRemovals | Where-Object {$_.DestinationPrefix -eq ($ip+'/32') -and $_.PolicyStore -eq $store -and $_.InterfaceIndex -eq 8101 -and $_.NextHop -eq $withHosts.Gateway}).Count -eq 1) 'Wrong host route removal'
+        }
+    }
     # 2. DHCP-provided DNS is reset rather than pinned.
     $script:ops.Clear(); Remove-Item -LiteralPath $StateFile; Save-State (New-Fixture $false)
     Restore

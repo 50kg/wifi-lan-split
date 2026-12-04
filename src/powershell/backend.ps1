@@ -162,14 +162,17 @@ function New-Check($Key,$Name,$State,$Detail,$Short='',$Fix='',$Hint='') {
     # State: ok | warn | error | info | off. Fix names the backend mode that can resolve it.
     [pscustomobject]@{Key=$Key;Name=$Name;State=$State;Detail=$Detail;Short=$Short;Fix=$Fix;Hint=$Hint}
 }
-function Get-FirewallCoverage($Rules,[string]$AdapterName,[string]$HotspotPrefix) {
+function Get-FirewallCoverage($Rules,[string]$AdapterName,[string]$HotspotPrefix,[string[]]$ExpectedV4) {
     $result=[pscustomobject]@{V4=$false;V6=$false;Hotspot=$false;ByType=$false}
     foreach ($r in $Rules) {
         # A rule reaches an adapter when its type is Wired or Any and its alias list is Any or names that adapter.
         $allAliases=$r.Aliases -contains 'Any'
         $applies=($r.Type -eq 'Wired' -or $r.Type -eq 'Any') -and ($allAliases -or ($AdapterName -and $r.Aliases -contains $AdapterName))
         if (-not $applies) {continue}
-        if ($r.Addresses -contains '0.0.0.0-192.167.255.255' -and $r.Addresses -contains '192.169.0.0-255.255.255.254') {$result.V4=$true; if ($allAliases) {$result.ByType=$true}}
+        if ($r.Addresses.Count -eq $ExpectedV4.Count -and -not (Compare-Object $ExpectedV4 $r.Addresses)) {
+            $result.V4=$true
+            if ($allAliases) {$result.ByType=$true}
+        }
         if ($r.Addresses -contains '::/1' -and $r.Addresses -contains '8000::/1') {$result.V6=$true}
         if ($HotspotPrefix) {
             foreach ($address in $r.Addresses) {
@@ -232,7 +235,10 @@ function Get-Status {
         }
     }
     $ethName=if ($e) {$e.Name} else {''}
-    $cov=Get-FirewallCoverage $coverRules $ethName $(if ($needsHotspot) {$hotspotPrefix} else {''})
+    $databaseHosts=@(if ($installed -or $partial) {foreach ($ip in $saved.DatabaseHosts) {$ip}})
+    $expectedV4=@(Get-DatabaseBlockRanges $databaseHosts)
+    $wiredScope=if ($databaseHosts.Count) {'内网及 '+$databaseHosts.Count+' 个数据库'} else {' 192.168 内网'}
+    $cov=Get-FirewallCoverage $coverRules $ethName $(if ($needsHotspot) {$hotspotPrefix} else {''}) $expectedV4
     $coverage=$cov.V4 -and $cov.V6 -and (-not $needsHotspot -or $cov.Hotspot)
     $profiles=@(Get-NetFirewallProfile -PolicyStore ActiveStore)
     $firewall=@($profiles | Where-Object {$_.Enabled.ToString() -ne 'True'}).Count -eq 0
@@ -246,10 +252,15 @@ function Get-Status {
     $physicalIndexes=@($adapters | ForEach-Object {$_.ifIndex})
     $others=@($up | Where-Object {(-not $w -or $_.ifIndex -ne $w.ifIndex) -and (-not $e -or $_.ifIndex -ne $e.ifIndex)})
     $publicName=''
-    try {
-        $choice=@(Find-NetRoute -RemoteIPAddress '1.1.1.1' -ErrorAction Stop) | Select-Object -First 1
-        if ($choice) {$publicName=@($up | Where-Object {$_.ifIndex -eq $choice.InterfaceIndex} | ForEach-Object {$_.Name}) -join ''}
-    } catch {}
+    if ($databaseHosts.Count) {
+        $defaultRoutes=@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+        if ($wifiUp -and $defaultRoutes.Count -and -not @($defaultRoutes | Where-Object InterfaceIndex -ne $w.ifIndex).Count) {$publicName=$w.Name}
+    } else {
+        try {
+            $choice=@(Find-NetRoute -RemoteIPAddress '1.1.1.1' -ErrorAction Stop) | Select-Object -First 1
+            if ($choice) {$publicName=@($up | Where-Object {$_.ifIndex -eq $choice.InterfaceIndex} | ForEach-Object {$_.Name}) -join ''}
+        } catch {}
+    }
 
     # Detail is the current value shown on the row. Short is the headline when this row is the main problem;
     # Hint answers "can the wired side reach the Internet right now" first, then says what to do.
@@ -264,7 +275,11 @@ function Get-Status {
     elseif (-not $cov.V4) {$checks.Add((New-Check 'firewall' '防火墙阻断' 'error' '缺少网线 IPv4 公网阻断规则' '防火墙阻断规则缺失' 'Restore' ($exposedHint+'规则可能被其他软件或管理员删掉了，请先还原，再重新启用。')))}
     elseif (-not $cov.V6) {$checks.Add((New-Check 'firewall' '防火墙阻断' 'error' '缺少网线 IPv6 阻断规则' '防火墙阻断规则缺失' 'Restore' ($exposedHint+'规则可能被其他软件或管理员删掉了，请先还原，再重新启用。')))}
     elseif ($needsHotspot -and -not $cov.Hotspot) {$checks.Add((New-Check 'firewall' '防火墙阻断' 'warn' ('当前热点子网 '+$hotspotPrefix+' 没有阻断') '热点子网没有阻断' 'Restore' '公网仍然被阻断。热点换过网段，请先还原，再连着现在的热点重新启用。'))}
-    else {$checks.Add((New-Check 'firewall' '防火墙阻断' 'ok' $(if ($cov.ByType) {'只放行 192.168 内网，IPv6 全部阻断'} else {'只放行 192.168 内网，IPv6 全部阻断 · 仅限“'+$ethName+'”'})))}
+    else {
+        $detail='只放行'+$wiredScope+'，IPv6 全部阻断'
+        if (-not $cov.ByType) {$detail+=' · 仅限“'+$ethName+'”'}
+        $checks.Add((New-Check 'firewall' '防火墙阻断' 'ok' $detail))
+    }
 
     $guardHint='防火墙仍在阻断，网线暂时不会访问公网。'
     if (-not $e) {$checks.Add((New-Check 'routes' '网线默认路由' 'off' '找不到网线网卡'))}
@@ -275,6 +290,19 @@ function Get-Status {
     }
     elseif ($running) {$checks.Add((New-Check 'routes' '网线默认路由' 'warn' ([string]$defaults+' 条，看守会自动清除') '网线有默认路由' 'Repair' '防火墙仍在阻断。看守通常在一秒内清除它。'))}
     else {$checks.Add((New-Check 'routes' '网线默认路由' 'warn' ([string]$defaults+' 条') '网线有默认路由' 'Repair' $guardHint))}
+
+    if ($databaseHosts.Count -and $installed) {
+        $wrong=@(foreach ($ip in $databaseHosts) {
+            $best=@(Find-NetRoute -RemoteIPAddress $ip -ErrorAction SilentlyContinue | Where-Object DestinationPrefix -eq ($ip+'/32'))
+            if (-not $ethUp -or $best.Count -ne 1 -or $best[0].InterfaceIndex -ne $e.ifIndex -or $best[0].NextHop -ne $saved.Gateway) {$ip}
+        })
+        if (-not $publicName) {
+            $checks.Add((New-Check 'wifi-route' '公网出口' 'error' '默认出口不符合分流设置' '请检查 Wi-Fi 默认路由' '' '连接 Wi-Fi 后重新检查，公网默认出口应为 Wi-Fi。'))
+        }
+        if ($wrong.Count) {
+            $checks.Add((New-Check 'db-routes' '数据库路由' 'error' ($wrong -join '、') '数据库有线路由异常' '' '请检查数据库的 /32 路由是否指向已配置的有线网关。'))
+        }
+    }
 
     if (-not $installed) {$checks.Add((New-Check 'guard' '路由看守' 'off' '未安装'))}
     elseif (-not $task) {$checks.Add((New-Check 'guard' '路由看守' 'warn' '开机任务不存在' '路由看守没有安装' 'Repair' $guardHint))}
@@ -292,18 +320,18 @@ function Get-Status {
     }
     $restricted=$cov.V4 -and $cov.V6
     Add-AdapterRow $w 'Wi-Fi' $(if ($w -and $publicName -eq $w.Name) {'公网出口'} else {''}) 'ok'
-    Add-AdapterRow $e '网线' $(if ($restricted) {'只能访问 192.168 内网'} elseif ($e -and $publicName -eq $e.Name) {'公网出口 · 未限制'} else {'未限制'}) $(if ($restricted) {'ok'} else {'error'})
+    Add-AdapterRow $e '网线' $(if ($restricted) {'只能访问'+$wiredScope} elseif ($e -and $publicName -eq $e.Name) {'公网出口 · 未限制'} else {'未限制'}) $(if ($restricted) {'ok'} else {'error'})
     $outside=@(); $wiredCount=1
     foreach ($a in $others) {
         $wired=$a.MediaType.ToString() -eq '802.3'
         if (-not $wired) {$outside+=$a.Name; continue}
         $otherDefaults=@(Get-NetRoute -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue).Count
-        $otherCov=Get-FirewallCoverage $coverRules $a.Name ''
+        $otherCov=Get-FirewallCoverage $coverRules $a.Name '' $expectedV4
         $physical=$physicalIndexes -contains $a.ifIndex
         $covered=$otherCov.V4 -and $otherCov.V6
         if (-not $physical -and -not $otherDefaults -and -not $covered) {$outside+=$a.Name; continue}
         $wiredCount++
-        Add-AdapterRow $a ('网线 '+$wiredCount) $(if ($covered) {'只能访问 192.168 内网'} elseif ($publicName -eq $a.Name) {'公网出口 · 未限制'} else {'未限制'}) $(if ($covered) {'ok'} else {'error'})
+        Add-AdapterRow $a ('网线 '+$wiredCount) $(if ($covered) {'只能访问'+$wiredScope} elseif ($publicName -eq $a.Name) {'公网出口 · 未限制'} else {'未限制'}) $(if ($covered) {'ok'} else {'error'})
         if (-not ($installed -or $partial)) {continue}
         if (-not $covered) {
             $checks.Add((New-Check 'other-wired' ('网线 '+$wiredCount) 'error' $(if ($otherDefaults) {'不在防火墙范围内，有默认路由'} else {'不在防火墙范围内'}) $(if ($otherDefaults) {'“'+$a.Name+'”可以直接上公网'} else {'“'+$a.Name+'”没有防火墙保护'}) 'Adapters' '先在系统里断开它。要长期使用，请还原设置后重新启用。'))
@@ -320,7 +348,7 @@ function Get-Status {
         $ready=$wifiUp -and $ethUp
         $summary=[pscustomobject]@{
             Level=if ($exposed) {'error'} else {'warn'}; Title='尚未启用分流'
-            Reason=if ($exposed) {'网线现在可以直接访问公网。'} elseif (-not $ready) {'先连接手机热点 Wi-Fi 和公司网线，再启用分流。'} else {'启用后，公网只走 Wi-Fi，网线只能访问 192.168 内网。'}
+            Reason=if ($exposed) {'网线现在可以直接访问公网。'} elseif (-not $ready) {'先连接手机热点 Wi-Fi 和公司网线，再启用分流。'} else {'启用后内网和已配置的数据库走网线，其他公网走 Wi-Fi。'}
             Hint=''; Action=if ($ready) {'Setup'} else {''}
         }
     } elseif ($problems.Count) {
@@ -329,7 +357,8 @@ function Get-Status {
         $action=if (@($problems | Where-Object Fix -ne 'Repair').Count -eq 0) {'Repair'} elseif ($first.Fix -eq 'Adapters') {'Adapters'} else {''}
         $summary=[pscustomobject]@{Level=$level; Title=$first.Short; Reason=$first.Hint; Hint=''; Action=$action}
     } else {
-        $summary=[pscustomobject]@{Level='ok'; Title='分流已生效'; Reason='公网走 Wi-Fi，网线只能访问 192.168.0.0/16。'; Hint=''; Action=''}
+        $reason=if ($databaseHosts.Count) {'内网和 '+$databaseHosts.Count+' 个数据库走网线，其他公网走 Wi-Fi。'} else {'公网走 Wi-Fi，网线只能访问 192.168.0.0/16。'}
+        $summary=[pscustomobject]@{Level='ok'; Title='分流已生效'; Reason=$reason; Hint=''; Action=''}
     }
     # While another change holds the operation lock, the readings may be half-way; say so and offer no actions.
     $busy=Test-OperationBusy
@@ -434,6 +463,7 @@ try {
             if ($after.WiredDefaults -ne 0) {$failed+=('网线默认路由还有 '+$after.WiredDefaults+' 条')}
             if (-not $after.GuardRunning) {$failed+='路由看守没有运行'}
             if (-not $after.WifiConnected) {$failed+='Wi-Fi 没有连接'}
+            if (-not $after.Healthy -and -not $failed.Count) {$failed+=$after.Summary.Title}
             if ($failed.Count) {throw ('续租后检查没有通过：'+($failed -join '，')+'。')}
             $message='网线 DHCP 续租成功：默认路由 0 条，看守正常，Wi-Fi 仍然连接。'
         }

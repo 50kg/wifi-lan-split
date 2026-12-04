@@ -2,6 +2,8 @@
 
 [简体中文](../架构与安全边界.md) | **English**
 
+Administrators may opt in to individual outbound IPv4 database exceptions in the protected data folder. Setup records the applied list and installs a /32 route for each host via the wired gateway. Status and restore use the saved list. These destination exceptions apply to all programs and ports.
+
 ## Call chain
 
 `双网分流.exe` → verify the backend files and place them in a protected folder → child process Windows PowerShell (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`) → `C:\ProgramData\WifiLanSplit\app\backend.ps1` → `network-core.ps1`.

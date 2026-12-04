@@ -22,6 +22,7 @@ function Reset-World([string]$HotspotIp='192.168.43.20',[switch]$ExtraAdapter) {
     Get-ChildItem -LiteralPath $Root -Directory | Remove-Item -Recurse -Force
 }
 function Show-Check {}
+function Assert-TrustedFile($Path) {Assert ($Path -eq (Join-Path $Root 'wired-database-ips.txt')) 'Unexpected file trust check'}
 function Get-NetAdapter([switch]$Physical) {if ($Physical) {$script:adapters | Where-Object Physical} else {$script:adapters}}
 function Get-Service($Name) {[pscustomobject]@{Name=$Name;Status='Running'}}
 function Get-ItemProperty($Path) {if ($Path -like '*Cryptography*') {[pscustomobject]@{MachineGuid='synthetic-test-machine'}} else {[pscustomobject]@{NameServer=''}}}
@@ -107,6 +108,27 @@ try {
     Assert (Test-Path (Join-Path $backupDir 'firewall.wfw')) 'Firewall export missing from the backup folder'
     $original=Get-Content -LiteralPath (Join-Path $backupDir 'state-at-setup.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     Assert ($original.Status -eq 'Applying' -and $original.Ethernet.Metric -eq 25) 'Original state copy missing from the backup folder'
+
+    Reset-World
+    $db=@('192.0.2.10','198.51.100.20')
+    $db | Set-Content -LiteralPath (Join-Path $Root 'wired-database-ips.txt')
+    Setup *> $null
+    $out=($script:rules | Where-Object Name -like '*Outbound-v4').RemoteAddress
+    $in=($script:rules | Where-Object Name -like '*Inbound-v4').RemoteAddress
+    foreach ($ip in $db) {
+        Assert (-not (Test-Blocked $ip $out) -and (Test-Blocked $ip $in)) 'Database exception must be outbound only'
+        Assert (@($script:ops | Where-Object {$_.Name -eq 'NewRoute' -and $_.Data.DestinationPrefix -eq ($ip+'/32') -and $_.Data.InterfaceIndex -eq 12 -and $_.Data.NextHop -eq '192.168.1.1'}).Count -eq 1) 'Expected host route missing'
+    }
+    Assert ((Test-Blocked '192.0.2.9' $out) -and (Test-Blocked '198.51.100.21' $out)) 'Adjacent addresses were allowed'
+    Assert ((Load-State).DatabaseHosts.Count -eq 2) 'Route ownership missing for restore'
+    foreach ($invalid in '10.0.0.8','192.168.1.7','::1','198.51.100.0/24','172.16.1.5','127.0.0.1','224.0.0.1','invalid') {
+        Reset-World
+        Set-Content -LiteralPath (Join-Path $Root 'wired-database-ips.txt') -Value $invalid
+        $refused=$false
+        try {Setup *> $null} catch {$refused=$true}
+        Assert ($refused -and -not $script:ops.Count) ('Invalid host accepted or changes made: '+$invalid)
+    }
+    Remove-Item -LiteralPath (Join-Path $Root 'wired-database-ips.txt')
 
     # 2. A hotspot outside 192.168 needs no extra rule.
     Reset-World -HotspotIp '172.20.10.5'
